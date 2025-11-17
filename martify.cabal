@@ -31,6 +31,7 @@ library
                      , Market.Onchain
                      , Market.Offchain
                      , Market.Trace
+                     , Market.Constants
                      , Utility
                      , SerialiseJSON
   build-depends:       aeson

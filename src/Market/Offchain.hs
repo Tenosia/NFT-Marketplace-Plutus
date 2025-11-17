@@ -13,7 +13,7 @@ import           Data.Monoid               as Mnd ( (<>), mconcat )
 import           Control.Monad             ( void, forever )
 import           Data.Aeson                (ToJSON)
 import           Data.Text                 (Text)
-import           Prelude                   (String, fromIntegral, ceiling, Float, (*), (-), (/), show, and, const)
+import           Prelude                   (String, fromIntegral, ceiling, Float, (*), (-), (/), show, and, const, (<>))
 
 
 import Plutus.Contract as Contract
@@ -61,6 +61,7 @@ import Plutus.ChainIndex.Tx ( ChainIndexTx(_citxData) )
 
 import           Market.Types               (MarketParams(..), NFTSale(..), SaleAction(..), SaleSchema, StartParams(..), BuyParams(..))
 import           Market.Onchain             as O2 ( Sale, typedBuyValidator, buyValidator, buyValidatorHash, nftDatum )
+import           Market.Constants           (marketFeePercent, marketFeePercentBulk, minAdaOutput)
 import           Utility                    (wallet, walletPubKeyHash, mp)
 
 
@@ -78,17 +79,31 @@ startSale sp = do
     Contract.logInfo @String "startSale transaction confirmed"
 
 
+-- | Calculate seller payment after fees and royalties
+-- Takes price, royalty percentage (0-100), and fee percentage (as decimal, e.g., 0.02 for 2%)
+calculateSellerPayment :: Integer -> Integer -> Float -> Integer
+calculateSellerPayment price royPrct feePercent = 
+    ceiling $ (1 - feePercent - fromIntegral royPrct / 100) * fromIntegral price
+
+-- | Calculate marketplace fee
+calculateMarketFee :: Integer -> Float -> Integer
+calculateMarketFee price feePercent = ceiling $ feePercent * fromIntegral price
+
+-- | Calculate royalty payment
+calculateRoyalty :: Integer -> Integer -> Integer
+calculateRoyalty price royPrct = ceiling $ fromIntegral royPrct / 100 * fromIntegral price
+
 buy :: BuyParams -> Contract w SaleSchema Text ()
 buy bp = do
     pkh <- Contract.ownPubKeyHash
     sale <- findSale (bCs bp, bTn bp)
     case sale of
-        Nothing -> Contract.logError @String "No sale found"
+        Nothing -> Contract.logError @String $ "No sale found for token: " <> show (bCs bp) <> "." <> show (bTn bp)
         Just (oref, o, nfts) -> do
             let r       = Redeemer $ PlutusTx.toBuiltinData Buy
                 val     = Value.singleton (nCurrency nfts) (nToken nfts) 1
-                valAdaS = Ada.lovelaceValueOf (ceiling ((1 - 0.02 - (fromIntegral (nRoyPrct nfts) / 100)) Prelude.* fromIntegral (nPrice nfts) :: Float))
-                valAdaF = Ada.lovelaceValueOf (ceiling (0.02 Prelude.* fromIntegral (nPrice nfts) :: Float))
+                valAdaS = Ada.lovelaceValueOf $ calculateSellerPayment (nPrice nfts) (nRoyPrct nfts) 0.02
+                valAdaF = Ada.lovelaceValueOf $ calculateMarketFee (nPrice nfts) 0.02
             let lookups = Constraints.typedValidatorLookups (O2.typedBuyValidator mp) <>
                           Constraints.unspentOutputs (Map.singleton oref o)   <>
                           Constraints.otherScript (O2.buyValidator mp)
@@ -101,7 +116,7 @@ buy bp = do
                 void $ awaitTxConfirmed $ getCardanoTxId ledgerTx
                 Contract.logInfo @String "buy transaction confirmed"
             else do
-               let valRoy  = Ada.lovelaceValueOf (ceiling (fromIntegral (nRoyPrct nfts) / 100 Prelude.* fromIntegral (nPrice nfts) :: Float))
+               let valRoy  = Ada.lovelaceValueOf $ calculateRoyalty (nPrice nfts) (nRoyPrct nfts)
                    txFinal = Constraints.mustPayToPubKey (nRoyAddr nfts) valRoy <> tx
                ledgerTx <- submitTxConstraintsWith lookups txFinal
                void $ awaitTxConfirmed $ getCardanoTxId ledgerTx
@@ -113,17 +128,17 @@ buy' (bp1, bp2) = do
     pkh <- Contract.ownPubKeyHash
     sale1 <- findSale (bCs bp1, bTn bp1)
     case sale1 of
-        Nothing -> Contract.logError @String "No sale found"
+        Nothing -> Contract.logError @String $ "No sale found for first token: " <> show (bCs bp1) <> "." <> show (bTn bp1)
         Just (oref, o, nfts) -> do
             sale2 <- findSale (bCs bp2, bTn bp2)
             case sale2 of
-                Nothing -> Contract.logError @String "No sale found2"
+                Nothing -> Contract.logError @String $ "No sale found for second token: " <> show (bCs bp2) <> "." <> show (bTn bp2)
                 Just (oref', o', nfts') -> do
                     let r       = Redeemer $ PlutusTx.toBuiltinData Buy
                         val     = Value.singleton (nCurrency nfts) (nToken nfts) 1
                         val'    = Value.singleton (nCurrency nfts') (nToken nfts') 1
-                        valAdaS = Ada.lovelaceValueOf (ceiling ((1 - 0.01 - (fromIntegral (nRoyPrct nfts) / 100)) Prelude.* fromIntegral (nPrice nfts) :: Float))
-                        valAdaF = Ada.lovelaceValueOf (ceiling (0.01 Prelude.* fromIntegral (nPrice nfts) :: Float))
+                        valAdaS = Ada.lovelaceValueOf $ calculateSellerPayment (nPrice nfts) (nRoyPrct nfts) 0.01
+                        valAdaF = Ada.lovelaceValueOf $ calculateMarketFee (nPrice nfts) 0.01
                     let lookups = Constraints.typedValidatorLookups (O2.typedBuyValidator mp) <>
                                   Constraints.unspentOutputs (Map.singleton oref o)   <>
                                   Constraints.unspentOutputs (Map.singleton oref' o')   <>
@@ -137,42 +152,45 @@ buy' (bp1, bp2) = do
                     if nRoyPrct nfts == 0 then do
                         ledgerTx <- submitTxConstraintsWith lookups tx
                         void $ awaitTxConfirmed $ getCardanoTxId ledgerTx
-                        Contract.logInfo @String "buy transaction confirmed"
+                        Contract.logInfo @String "bulk buy transaction confirmed"
                     else do
-                        let valRoy  = Ada.lovelaceValueOf (ceiling (fromIntegral (nRoyPrct nfts) / 100 Prelude.* fromIntegral (nPrice nfts) :: Float))
+                        let valRoy  = Ada.lovelaceValueOf $ calculateRoyalty (nPrice nfts) (nRoyPrct nfts)
                             txFinal = Constraints.mustPayToPubKey (nRoyAddr nfts) valRoy <> tx
                         ledgerTx <- submitTxConstraintsWith lookups txFinal
                         void $ awaitTxConfirmed $ getCardanoTxId ledgerTx
-                        Contract.logInfo @String "buy transaction confirmed"
+                        Contract.logInfo @String "bulk buy transaction confirmed"
 
 
 update :: (BuyParams, Integer) -> Contract w SaleSchema Text ()
 update (bp, newprice) = do
-    sale <- findSale (bCs bp, bTn bp)
-    case sale of
-        Nothing -> Contract.logError @String "No sale found"
-        Just (oref, o, nfts) -> do
-            let r       = Redeemer $ PlutusTx.toBuiltinData Close
-                val     = Value.singleton (nCurrency nfts) (nToken nfts) 1
-                nfts'   = nfts { nPrice = newprice }
-                lookups = Constraints.typedValidatorLookups (O2.typedBuyValidator mp) <>
-                          Constraints.otherScript (O2.buyValidator mp)                <>
-                          Constraints.unspentOutputs (Map.singleton oref o)
-                tx      = Constraints.mustSpendScriptOutput oref r <>
-                          Constraints.mustPayToTheScript nfts' val
-            ledgerTx <- submitTxConstraintsWith lookups tx
-            void $ awaitTxConfirmed $ getCardanoTxId ledgerTx
-            Contract.logInfo @String "Price updated"
+    if newprice <= 0 then
+        Contract.logError @String "Price must be greater than zero"
+    else do
+        sale <- findSale (bCs bp, bTn bp)
+        case sale of
+            Nothing -> Contract.logError @String $ "No sale found for token: " <> show (bCs bp) <> "." <> show (bTn bp)
+            Just (oref, o, nfts) -> do
+                let r       = Redeemer $ PlutusTx.toBuiltinData Close
+                    val     = Value.singleton (nCurrency nfts) (nToken nfts) 1
+                    nfts'   = nfts { nPrice = newprice }
+                    lookups = Constraints.typedValidatorLookups (O2.typedBuyValidator mp) <>
+                              Constraints.otherScript (O2.buyValidator mp)                <>
+                              Constraints.unspentOutputs (Map.singleton oref o)
+                    tx      = Constraints.mustSpendScriptOutput oref r <>
+                              Constraints.mustPayToTheScript nfts' val
+                ledgerTx <- submitTxConstraintsWith lookups tx
+                void $ awaitTxConfirmed $ getCardanoTxId ledgerTx
+                Contract.logInfo @String $ "Price updated to " <> show newprice
 
 
 close :: BuyParams -> Contract w SaleSchema Text ()
 close bp = do
     sale <- findSale (bCs bp, bTn bp)
     case sale of
-        Nothing -> Contract.logError @String "No sale found"
+        Nothing -> Contract.logError @String $ "No sale found for token: " <> show (bCs bp) <> "." <> show (bTn bp)
         Just (oref, o, nfts) -> do
             let r       = Redeemer $ PlutusTx.toBuiltinData Close
-                val     = Value.singleton (nCurrency nfts) (nToken nfts) 1 <> Ada.lovelaceValueOf 1724100
+                val     = Value.singleton (nCurrency nfts) (nToken nfts) 1 <> Ada.lovelaceValueOf minAdaOutput
                 lookups = Constraints.typedValidatorLookups (O2.typedBuyValidator mp) <>
                           Constraints.otherScript (O2.buyValidator mp)                <>
                           Constraints.unspentOutputs (Map.singleton oref o)
